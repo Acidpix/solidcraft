@@ -276,7 +276,7 @@ pub fn item_rect(rect: Rect, control: Control<'_>) -> Rect {
 }
 
 pub fn icon_control(control: Control<'_>) -> bool {
-    matches!(control, Control::Icon { .. } | Control::Command { .. } | Control::Documents | Control::Assistant { .. })
+    matches!(control, Control::Icon { .. } | Control::Command { .. } | Control::Hub { .. } | Control::Documents | Control::Assistant { .. })
 }
 
 /// One mapping for movable bar controls, tray tiles and draggable document/view tabs.
@@ -549,6 +549,12 @@ pub enum Control<'a> {
         icon: &'a str,
         enabled: bool,
     },
+    /// The Hub button: nine small squares in a 3x3 grid that swell in a wave on hover, drawn held
+    /// while the Hub panel is `open`.
+    Hub {
+        enabled: bool,
+        open: bool,
+    },
     File {
         label: &'a str,
         enabled: bool,
@@ -676,6 +682,27 @@ pub fn paint_control(ui: &mut egui::Ui, rect: Rect, control: Control<'_>, respon
                     Some(true),
                     if enabled { 1.0 } else { 0.35 },
                 );
+            }
+            Control::Hub { enabled, open } => {
+                let ink = if enabled || editing { t.app_bar_text } else { t.app_bar_text.gamma_multiply(0.35) };
+                if open {
+                    p.rect_filled(rect, ITEM_RADIUS, t.app_bar_hover);
+                } else if enabled && hot {
+                    p.rect_filled(rect, ITEM_RADIUS, t.app_bar_hover_button);
+                }
+                let grid = Rect::from_center_size(rect.center(), vec2(ITEM_ICON_SIZE, ITEM_ICON_SIZE));
+                let cell = ITEM_ICON_SIZE * 0.24;
+                let gap = (ITEM_ICON_SIZE - 3.0 * cell) / 2.0;
+                let wave = ui.ctx().animate_bool_with_time(response.id.with("hub_wave"), hot && enabled, 0.35);
+                let animated = ui.ctx().global_style().animation_time > 0.0;
+                for r in 0..3_u32 {
+                    for c in 0..3_u32 {
+                        let local = (wave * 1.8 - (r + c) as f32 * 0.2).clamp(0.0, 1.0);
+                        let swell = if animated { 1.0 + 0.30 * (local * std::f32::consts::PI).sin() } else { 1.0 };
+                        let centre = pos2(grid.left() + cell / 2.0 + c as f32 * (cell + gap), grid.top() + cell / 2.0 + r as f32 * (cell + gap));
+                        p.rect_filled(Rect::from_center_size(centre, vec2(cell * swell, cell * swell)), 1, ink);
+                    }
+                }
             }
             Control::File { label, enabled, open } => {
                 if enabled && (hot || open) {
@@ -914,6 +941,8 @@ pub struct AppBar<'a> {
     /// The File button's label; it is enabled with `home`, and drawn held while its menu is open.
     pub file: &'a str,
     pub file_open: bool,
+    /// The Hub panel is open: its button is drawn held.
+    pub hub_open: bool,
     /// The file actions after File.
     pub actions: Vec<BarButton<'a>>,
     /// How many quick-access buttons the app draws after them (one `step` each).
@@ -1071,7 +1100,7 @@ fn pill(ui: &mut egui::Ui, bar: Rect, rect: Rect, p: &Pill, h: &Handles, actions
 
 /// An icon button of the bar, dimmed and deaf to clicks when disabled (its tip still shows).
 /// Returns whether it was clicked.
-fn icon_button(ui: &mut egui::Ui, bar: Rect, at: f32, b: &BarButton, _compact: bool, handles: &Handles) -> bool {
+fn icon_button(ui: &mut egui::Ui, bar: Rect, at: f32, b: &BarButton, _compact: bool, hub_open: bool, handles: &Handles) -> bool {
     let width = ITEM_HEIGHT;
     let br = Rect::from_center_size(pos2(at, bar.center().y), vec2(width, ITEM_HEIGHT));
     let resp = ui.interact(br, ui.scope_id().with(("ab", b.id)), if b.id == "overflow" { Sense::click() } else { Sense::click_and_drag() });
@@ -1079,14 +1108,12 @@ fn icon_button(ui: &mut egui::Ui, bar: Rect, at: f32, b: &BarButton, _compact: b
     for prefix in handles.button {
         solidcraft_ui_registry::publish_target(&handle(prefix, b.id), br);
     }
-    paint_item(
-        ui,
-        br,
-        Control::Icon { icon: b.icon, size: 18.0, enabled: b.enabled },
-        &resp,
-        item_opacity(ui.ctx(), b.id),
-        if b.id == "overflow" { "more" } else { b.id },
-    );
+    let control = if b.id == "hub" {
+        Control::Hub { enabled: b.enabled, open: hub_open }
+    } else {
+        Control::Icon { icon: b.icon, size: 18.0, enabled: b.enabled }
+    };
+    paint_item(ui, br, control, &resp, item_opacity(ui.ctx(), b.id), if b.id == "overflow" { "more" } else { b.id });
     let clicked = resp.backing_on_hover_text(b.tip).clicked();
     b.enabled && clicked
 }
@@ -1220,7 +1247,7 @@ pub fn show_with_offers(ui: &mut egui::Ui, data: &AppBar, bar: Rect, content: Re
     // The file actions, then the app's quick-access buttons.
     for (b, at) in data.actions.iter().zip(&geometry.actions) {
         if let Some(at) = at
-            && icon_button(ui, r, r.left() + at, b, compact, h)
+            && icon_button(ui, r, r.left() + at, b, compact, data.hub_open, h)
         {
             actions.push(BarAction::Button { id: b.id.to_string() });
         }
@@ -1235,7 +1262,7 @@ pub fn show_with_offers(ui: &mut egui::Ui, data: &AppBar, bar: Rect, content: Re
         solidcraft_ui_registry::publish_target(h.search, search);
     }
     let help = r.left() + geometry.help;
-    if visible("help") && icon_button(ui, r, help, &data.help, compact, h) {
+    if visible("help") && icon_button(ui, r, help, &data.help, compact, false, h) {
         actions.push(BarAction::Help { x: help });
     }
     // An offer (a newer release) sits before the right cluster, in the space up to the file
@@ -1315,7 +1342,7 @@ pub fn show_with_offers(ui: &mut egui::Ui, data: &AppBar, bar: Rect, content: Re
         for handle in ["titlebar:overflow", "appbar:overflow"] {
             solidcraft_ui_registry::publish_target(handle, button);
         }
-        if icon_button(ui, r, button.center().x, &b, false, h) {
+        if icon_button(ui, r, button.center().x, &b, false, false, h) {
             let pass = ui.ctx().cumulative_pass_nr();
             ui.ctx().data_mut(|d| {
                 let id = egui::Id::unique("sc_appbar_overflow_open");
