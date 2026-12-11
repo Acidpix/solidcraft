@@ -9,6 +9,7 @@
 
 pub mod agent_setup;
 pub mod agent_tools;
+pub mod apps;
 pub mod batch_failing;
 pub mod batch_params;
 pub mod batch_preflight;
@@ -67,6 +68,7 @@ pub mod slicers;
 pub mod snap;
 pub mod status_details;
 pub mod status_items;
+pub mod step_delta;
 pub mod thumbnail;
 pub mod timing;
 pub mod title_block_text;
@@ -1283,6 +1285,10 @@ pub struct Session {
     sketch_finish_events: std::collections::VecDeque<SketchFinishEvent>,
     sketch_finish_sequence: u64,
     sketch_finish_pending: bool,
+    /// The commands that leave the evaluation of their change to the next command that reads
+    /// the model: a standard part's drawing commands while `parts.insert` or `parts.resize`
+    /// builds it. None otherwise.
+    pub(crate) leaves_evaluation: &'static [&'static str],
     /// The sketch a person entered from the UI (not a command): finishing it empty deletes it.
     sketch_by_person: Option<u64>,
     edit_source_sketch: Option<u64>,
@@ -1589,6 +1595,9 @@ pub struct Session {
     pub section_slices: std::collections::BTreeMap<u64, f64>,
     /// Component identification colours are enabled when present; view state only.
     pub colored_components: Option<()>,
+    /// Every face is coloured by the surface label the kernel stores it on (`inspect.surface_types`);
+    /// view state only, kept per view like the component colours.
+    pub surface_types: bool,
     /// Surface analysis shading the model (zebra, draft, curvature map).
     pub analysis: Option<SurfaceAnalysis>,
     /// The seams `inspect.continuity` last measured, for the viewport to shade. View state: not
@@ -2014,6 +2023,7 @@ pub struct InspectState {
     // Retaining the snapshot makes document mutation change its copy-on-write identity.
     source: Arc<Document>,
     pub colored_components: Option<()>,
+    pub surface_types: bool,
     pub section: SectionState,
     pub analysis: Option<SurfaceAnalysis>,
     pub continuity: Vec<ContinuitySeam>,
@@ -2028,6 +2038,7 @@ impl Session {
         InspectState {
             source: self.doc.clone(),
             colored_components: self.colored_components,
+            surface_types: self.surface_types,
             section: self.section_state(),
             analysis: self.analysis,
             continuity: self.continuity.clone(),
@@ -2041,6 +2052,7 @@ impl Session {
     pub fn set_inspect(&mut self, state: InspectState) {
         let current = Arc::ptr_eq(&state.source, &self.doc);
         self.colored_components = state.colored_components;
+        self.surface_types = state.surface_types;
         // Passive view swaps restore the complete cut without publishing a display edit or
         // changing the shared window's status ordering on every tile paint.
         let SectionState { planes, hidden, hatch, folder, slices } = state.section;
@@ -2384,6 +2396,7 @@ impl Session {
             sketch_finish_events: Default::default(),
             sketch_finish_sequence: 0,
             sketch_finish_pending: false,
+            leaves_evaluation: &[],
             sketch_by_person: None,
             edit_source_sketch: None,
             prepared_edit_source: None,
@@ -2485,6 +2498,7 @@ impl Session {
             section_slices: Default::default(),
             section_hatch: true,
             colored_components: None,
+            surface_types: false,
             analysis: None,
             continuity: Vec::new(),
             isocurves: Vec::new(),
@@ -4973,6 +4987,7 @@ impl Session {
         let reads_model = spec.reads_model
             && !(self.sheet_sketching() && spec.part == cmd::Part::Sketch)
             && !(spec.id == "selection.delete" && cmd::delete::in_drawing(self, params));
+        let leaves_evaluation = self.leaves_evaluation.contains(&spec.id);
         // What an import's SMLib check found since it was shown is in the model a command reads.
         self.model.settle_import_checks();
         if live.is_none() {
@@ -4983,7 +4998,7 @@ impl Session {
             if reads_model {
                 self.model.settle_feature_checks(true);
             }
-            if reads_model && (self.model.is_stale() || self.sketch_finish_pending) {
+            if reads_model && (self.model.is_stale() || (self.sketch_finish_pending && !leaves_evaluation)) {
                 // Evaluated for the command to read: its checks end before it reads.
                 let background = std::mem::replace(&mut self.background_checks, false);
                 self.refresh();
@@ -5287,6 +5302,12 @@ impl Session {
                         }
                         None if render_only => self.refresh_render(&previous_doc),
                         None if display_only => self.refresh_display(),
+                        // The next command that reads the model evaluates the design, as after
+                        // a finished sketch.
+                        None if leaves_evaluation => {
+                            self.sketch_finish_pending = true;
+                            self.revision += 1;
+                        }
                         None => self.refresh_from(&previous_doc, matches!(spec.id, "edit.undo" | "edit.redo") || is_save),
                     }
                     // Now that `self.model` holds its new states, drop any kept step evaluation
@@ -5701,6 +5722,7 @@ impl Session {
             sketch_finish_events: Default::default(),
             sketch_finish_sequence: self.sketch_finish_sequence,
             sketch_finish_pending: self.sketch_finish_pending,
+            leaves_evaluation: &[],
             sketch_by_person: self.sketch_by_person,
             edit_source_sketch: self.edit_source_sketch,
             prepared_edit_source: self.prepared_edit_source.clone(),
@@ -5811,6 +5833,7 @@ impl Session {
             section_slices: Default::default(),
             section_hatch: true,
             colored_components: None,
+            surface_types: false,
             analysis: None,
             continuity: Vec::new(),
             isocurves: Vec::new(),
@@ -5931,6 +5954,7 @@ impl Session {
             sketch_finish_events: Default::default(),
             sketch_finish_sequence: 0,
             sketch_finish_pending: false,
+            leaves_evaluation: &[],
             sketch_by_person: None,
             edit_source_sketch: None,
             prepared_edit_source: None,
@@ -6038,6 +6062,7 @@ impl Session {
             section_slices: Default::default(),
             section_hatch: true,
             colored_components: None,
+            surface_types: false,
             analysis: None,
             continuity: Vec::new(),
             isocurves: Vec::new(),
@@ -7017,8 +7042,16 @@ impl Session {
 
     /// The same evaluated preview in occurrence coordinates, including uncaptured moves.
     pub fn preview_world(&self, commands: &[(String, Value)]) -> Result<Preview> {
+        self.preview_world_evaluated(commands).map(|(preview, _)| preview)
+    }
+
+    /// [`Session::preview_world`], with the model it evaluated, which OK takes as
+    /// [`Session::preview_evaluated`] gives it (#27101): a whole preview drawn where the view
+    /// shows each body (#29475).
+    pub fn preview_world_evaluated(&self, commands: &[(String, Value)]) -> Result<(Preview, Evaluated)> {
         let (after, replies) = self.preview_scratch().preview_in_place(commands, None)?;
-        Ok(Preview::new(self.world_state()?, after.world_state()?, self, &after, replies))
+        let preview = Preview::new(self.world_state()?, after.world_state()?, self, &after, replies);
+        Ok((preview, Evaluated(after.model)))
     }
 
     /// World preview with each session's visibility applied, including new body placements.
@@ -7495,6 +7528,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         plane_extents,
         view_frame,
         plugin_data,
+        plugin_data_omissions,
         markup_images,
         linked_bodies_left_out,
         container_generator,
@@ -7503,6 +7537,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         deleted_feature_names: _,
     } = a;
     *plugin_data == b.plugin_data
+        && *plugin_data_omissions == b.plugin_data_omissions
         && *markup_images == b.markup_images
         && *linked_bodies_left_out == b.linked_bodies_left_out
         && *container_generator == b.container_generator
