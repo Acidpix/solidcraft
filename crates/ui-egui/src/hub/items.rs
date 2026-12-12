@@ -3,16 +3,14 @@
 
 use std::collections::HashMap;
 
-use egui::{Align2, Color32, FontId, Id, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2, pos2, vec2};
+use egui::{Align2, FontId, Id, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2, pos2, vec2};
 use solidcraft_theme::Tokens;
 
 use super::mock::{self, Form, Kind, Node, Saved, Sync};
-use super::{Act, HubState, UPLOAD_S, View, animated, details, name_error, name_field, turning_arrows};
+use super::{Act, HubState, UPLOAD_S, View, animated, details, name_error, name_field};
 use crate::SolveApp;
-use crate::ui_kit::{self, BackingTooltipExt as _, Item, Menu, PartCard, PartCardSize, PartFace, PreviewArt};
+use crate::ui_kit::{self, FileRow, Item, Menu, PartCard, PartCardSize, PartFace, PreviewArt, SyncState};
 
-/// A large row's picture.
-const THUMB: f32 = 78.0;
 /// The room the list keeps clear on the right for its scroll bar.
 pub(super) const SCROLL_BAR: f32 = 10.0;
 
@@ -84,9 +82,9 @@ pub(super) fn show(app: &mut SolveApp, hub: &mut HubState, ui: &mut Ui, now: f64
             cell.multiply_opacity(opacity);
             let asked = match view {
                 View::Large => large_row(hub, &mut cell, rect, &node, &face, now),
-                View::Compact => compact_row(hub, &mut cell, rect, &node, &face, now),
+                View::Compact => tree_row(hub, &mut cell, rect, &node, &face, 0, false, now),
                 View::Grid => card(hub, &mut cell, rect, &node, &face, now),
-                View::Tree => tree_row(hub, &mut cell, rect, &node, &face, place.depth, now),
+                View::Tree => tree_row(hub, &mut cell, rect, &node, &face, place.depth, true, now),
             };
             act = act.take().or(asked);
             if let Some((_, at)) = hub.flash.filter(|(id, _)| *id == node.id) {
@@ -232,90 +230,43 @@ fn clicks(response: &Response, node: &Node, face: &Face) -> Option<Act> {
     response.clicked().then_some(Act::Select(node.id))
 }
 
-/// The arrow at the end of a design's row: it opens the design's card, and points up while the card
-/// is open.
-fn arrow(hub: &mut HubState, ui: &Ui, item: Rect, rect: Rect, node: &Node, now: f64) -> Option<Act> {
-    let t = Tokens::get();
-    let response = ui.interact(rect, Id::unique(("sc_hub_arrow", hub.active, node.id)), Sense::click());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tr!("hub.details")));
+/// The button at the end of a design's row that opens the design's card.
+fn arrow(hub: &mut HubState, ui: &mut Ui, item: Rect, rect: Rect, node: &Node) -> Option<Act> {
+    let response = ui_kit::icon_button_at(ui, rect, "chevron", tr!("hub.details"));
     crate::scenario::publish_target(&format!("hub:more:{}", node.name), rect);
-    let turned = details::turned(hub, ui.ctx(), node);
-    let lit = if response.hovered() || response.has_focus() { 1.0 } else { turned };
-    ui.painter().rect_filled(rect, t.control_radius, t.hover.gamma_multiply(lit));
-    let ink = t.text_dim.lerp_to_gamma(t.accent, turned);
-    let drop = 2.2 * (1.0 - 2.0 * turned);
-    let at = |x: f32, y: f32| rect.center() + vec2(x, y);
-    ui.painter().add(egui::Shape::line(vec![at(-4.0, -drop), at(0.0, drop), at(4.0, -drop)], Stroke::new(1.6, ink)));
-    // The click that closes the card is the arrow's: the card is not drawn to take it as well.
-    let act = if response.clicked() { Some(Act::Details(node.id)) } else { details::show(hub, &response, item, Some(rect), node, now) };
-    response.backing_on_hover_text(tr!("hub.details"));
-    act
+    // The click that closes the card is the button's: the card is not drawn to take it as well.
+    if response.clicked() { Some(Act::Details(node.id)) } else { details::show(hub, &response, item, node) }
 }
 
-/// A row's response and its ground: lit under the pointer, in the accent when selected.
-fn ground(ui: &Ui, hub: &HubState, rect: Rect, node: &Node, selected: bool, rest: Color32) -> Response {
-    let t = Tokens::get();
-    let response = ui.interact(rect, Id::unique(("sc_hub_row", hub.active, node.id)), Sense::click());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, node.name.as_str()));
-    if selected {
-        ui.painter().rect(rect, t.radius_md, t.accent_soft, t.control_border_stroke(t.accent), StrokeKind::Inside);
-    } else {
-        let lit = ui.ctx().animate_bool_with_time(response.id.with("lit"), response.hovered() || response.has_focus(), 0.12);
-        ui.painter().rect_filled(rect, t.radius_md, rest.lerp_to_gamma(t.hover, lit));
-    }
-    response
-}
-
-/// How a design stands with the hub: a tick, an arrow up (to send) or down (to receive), or turning
-/// arrows while it is on its way. `backed` sets it on a disc, over a picture.
-fn sync_mark(ui: &Ui, centre: Pos2, node: &Node, face: &Face, backed: bool, now: f64) {
+/// How a design stands with the hub, as the kit's mark at `centre`; `backed` sets it on a disc,
+/// over a picture.
+fn sync_mark(ui: &Ui, centre: Pos2, node: &Node, face: &Face, backed: bool) {
     if node.is_folder() {
         return;
     }
-    let t = Tokens::get();
-    let p = ui.painter();
-    if backed {
-        p.circle_filled(centre, 8.0, t.panel);
-    }
-    if face.busy || face.upload.is_some() {
-        turning_arrows(ui, centre, 4.5, Some(now), Stroke::new(1.3, t.accent));
-        return;
-    }
-    let (ink, label) = match node.sync {
-        Sync::Synced => (t.form_success, tr!("hub.synced")),
-        Sync::ToSend => (t.accent, tr!("hub.to_send")),
-        Sync::ToReceive => (t.warning, tr!("hub.to_receive")),
-    };
-    p.circle_filled(centre, 7.0, ink.gamma_multiply(0.18));
-    let stroke = Stroke::new(1.4, ink);
-    let at = |x: f32, y: f32| centre + vec2(x, y);
-    if node.sync == Sync::Synced {
-        p.add(egui::Shape::line(vec![at(-3.0, 0.2), at(-0.8, 2.4), at(3.2, -2.2)], stroke));
+    let (state, tip) = if face.busy || face.upload.is_some() {
+        (SyncState::Busy, tr!("hub.syncing"))
     } else {
-        let up = if node.sync == Sync::ToSend { 1.0 } else { -1.0 };
-        p.line_segment([at(0.0, 3.4 * up), at(0.0, -3.2 * up)], stroke);
-        p.add(egui::Shape::line(vec![at(-2.6, -0.6 * up), at(0.0, -3.3 * up), at(2.6, -0.6 * up)], stroke));
-    }
-    let mark = ui.interact(Rect::from_center_size(centre, Vec2::splat(16.0)), Id::unique(("sc_hub_mark", node.id)), Sense::hover());
-    mark.backing_on_hover_text(label);
+        match node.sync {
+            Sync::Synced => (SyncState::Synced, tr!("hub.synced")),
+            Sync::ToSend => (SyncState::ToSend, tr!("hub.to_send")),
+            Sync::ToReceive => (SyncState::ToReceive, tr!("hub.to_receive")),
+        }
+    };
+    ui_kit::sync_mark(ui, Id::unique(("sc_hub_mark", node.id)), centre, state, tip, backed);
 }
 
-/// An upload's progress along the bottom of `rect`.
-fn progress(ui: &Ui, rect: Rect, fraction: Option<f32>) {
+/// An upload's progress, the kit's bar along the bottom of `rect`.
+fn progress(ui: &mut Ui, rect: Rect, fraction: Option<f32>) {
     let Some(fraction) = fraction else { return };
-    let t = Tokens::get();
-    let bar = rect.with_min_y(rect.bottom() - 3.0);
-    ui.painter().rect_filled(bar, 1, t.dialog_rule);
-    ui.painter().rect_filled(bar.with_max_x(bar.left() + bar.width() * fraction), 1, t.accent);
+    let bar = rect.with_min_y(rect.bottom() - Tokens::get().space_6);
+    let mut strip = ui.new_child(UiBuilder::new().id_salt("sc_hub_progress").max_rect(bar));
+    ui_kit::progress(&mut strip, "hub_upload", fraction);
 }
 
-/// The item's name in `rect`, or the field that changes it.
-fn name(hub: &mut HubState, ui: &mut Ui, rect: Rect, node: &Node, face: &Face, font: FontId, now: f64) {
+/// The field that renames the item, in `rect`, with what is wrong with the name under it.
+fn rename(hub: &mut HubState, ui: &mut Ui, rect: Rect, now: f64) {
     let t = Tokens::get();
-    if !face.renaming {
-        ui_kit::paint_text(ui, rect, &node.name, font, t.form_ink, false);
-        return;
-    }
     let field = Rect::from_center_size(rect.center(), vec2(rect.width(), t.control_height));
     if let Some(error) = hub.edit.as_ref().and_then(|e| e.error) {
         let at = field.left_bottom() + vec2(0.0, t.space_2);
@@ -326,105 +277,71 @@ fn name(hub: &mut HubState, ui: &mut Ui, rect: Rect, node: &Node, face: &Face, f
 
 fn large_row(hub: &mut HubState, ui: &mut Ui, rect: Rect, node: &Node, face: &Face, now: f64) -> Option<Act> {
     let t = Tokens::get();
-    let response = ground(ui, hub, rect, node, face.selected, t.card_fill);
-    let thumb = rect.with_max_x(rect.left() + THUMB).shrink(t.space_4);
-    if node.is_folder() {
-        ui.painter().rect_filled(thumb, t.radius_md, t.accent.gamma_multiply(0.10));
-        let lift = ui.ctx().animate_bool_with_time(response.id.with("lift"), response.hovered(), 0.15);
-        let icon = Rect::from_center_size(thumb.center() - vec2(0.0, lift * 2.0), Vec2::splat(28.0 + lift * 3.0));
-        crate::icons::paint_ink(ui.painter(), icon, "folder", t.accent);
-    } else {
-        ui_kit::file_preview(ui, response.id.with("preview"), thumb, face.art, response.hovered(), 1.0);
-        if face.art.is_none() {
-            crate::icons::paint_icon(ui.painter(), Rect::from_center_size(thumb.center(), Vec2::splat(40.0)), kind_icon(node), 1.0);
-        }
-    }
-    progress(ui, thumb, face.upload);
-    if !face.selected {
-        ui.painter().rect_stroke(rect, t.radius_md, t.control_border_stroke(t.border), StrokeKind::Inside);
-    }
+    let folder = node.is_folder();
     let more = Rect::from_center_size(pos2(rect.right() - t.space_16, rect.center().y), Vec2::splat(t.form_close_size));
     let mark = pos2(more.left() - t.space_10, rect.center().y);
-    let right = if node.is_folder() { rect.right() - t.space_12 } else { mark.x - t.space_12 };
-    let left = thumb.right() + t.space_10;
-    let middle = rect.center().y;
-    let act = clicks(&response, node, face);
-    let line = Rect::from_min_max(pos2(left, middle - 20.0), pos2(right, middle));
-    name(hub, ui, line, node, face, ui_kit::type_face::semibold(t.font_button), now);
-    if !face.renaming {
-        let detail = Rect::from_min_max(pos2(left, middle + 1.0), pos2(right, middle + 19.0));
-        ui_kit::paint_text(ui, detail, &face.detail, FontId::proportional(t.font_small), t.text_dim, false);
+    let row = FileRow {
+        name: if face.renaming { "" } else { &node.name },
+        detail: &face.detail,
+        folder,
+        picture: face.art,
+        icon: kind_icon(node),
+        selected: face.selected,
+        progress: face.upload,
+        trailing: if folder { 0.0 } else { rect.right() - mark.x },
+        accent: accent(),
+    };
+    let out = ui_kit::file_row(ui, Id::unique(("sc_hub_row", hub.active, node.id)), rect, &row);
+    let act = clicks(&out.response, node, face);
+    if face.renaming {
+        rename(hub, ui, out.name, now);
     }
-    sync_mark(ui, mark, node, face, false, now);
+    sync_mark(ui, mark, node, face, false);
     // A folder has only its right-click menu.
-    let asked = if node.is_folder() { None } else { arrow(hub, ui, rect, more, node, now) };
-    act.or(asked)
-}
-
-fn compact_row(hub: &mut HubState, ui: &mut Ui, rect: Rect, node: &Node, face: &Face, now: f64) -> Option<Act> {
-    let t = Tokens::get();
-    let response = ground(ui, hub, rect, node, face.selected, t.panel);
-    let act = clicks(&response, node, face);
-    let icon = Rect::from_center_size(pos2(rect.left() + t.space_14, rect.center().y), Vec2::splat(t.space_16));
-    if node.is_folder() {
-        crate::icons::paint_ink(ui.painter(), icon, "folder", t.accent);
-    } else {
-        crate::icons::paint_icon(ui.painter(), icon, kind_icon(node), 1.0);
-    }
-    let detail = if node.is_folder() || hub.query().is_some() { face.detail.clone() } else { last_saved(node) };
-    let font = FontId::proportional(t.font_small);
-    let wide = ui.painter().layout_no_wrap(detail.clone(), font.clone(), t.text_dim).size().x.ceil() + 1.0;
-    let mark = pos2(rect.right() - t.space_12, rect.center().y);
-    let end = mark.x - t.space_14;
-    let start = end - wide.min(rect.width() * 0.45);
-    ui_kit::paint_text(ui, Rect::from_min_max(pos2(start, rect.top()), pos2(end, rect.bottom())), &detail, font, t.text_dim, false);
-    let line = Rect::from_min_max(pos2(icon.right() + t.space_8, rect.top()), pos2(start - t.space_8, rect.bottom()));
-    name(hub, ui, line, node, face, FontId::proportional(t.font_label), now);
-    sync_mark(ui, mark, node, face, false, now);
-    progress(ui, rect, face.upload);
-    let asked = details::show(hub, &response, rect, None, node, now);
+    let asked = if folder { None } else { arrow(hub, ui, rect, more, node) };
     act.or(asked)
 }
 
 fn card(hub: &mut HubState, ui: &mut Ui, rect: Rect, node: &Node, face: &Face, now: f64) -> Option<Act> {
     let t = Tokens::get();
     let size = PartCardSize::Medium;
-    let accent = crate::workspace::tab_accent(&t, "MODEL");
     let part = if node.is_folder() { PartFace::Folder { count: &face.detail } } else { PartFace::Part { picture: face.art, badge: None } };
     let shown = if face.renaming { "" } else { node.name.as_str() };
-    let response =
-        ui_kit::part_card(ui, PartCard { name: shown, face: part, size, width: rect.width(), selected: face.selected, dragging: false, accent });
+    let card = PartCard { name: shown, face: part, size, width: rect.width(), selected: face.selected, dragging: false, accent: accent() };
+    let response = ui_kit::part_card(ui, card);
     let act = clicks(&response, node, face);
     let picture = rect.with_max_y(rect.top() + size.picture());
     if face.renaming {
-        name(hub, ui, rect.with_min_y(picture.bottom()), node, face, FontId::proportional(t.font_label), now);
+        rename(hub, ui, rect.with_min_y(picture.bottom()), now);
     }
-    sync_mark(ui, picture.right_top() + vec2(-t.space_12, t.space_12), node, face, true, now);
+    sync_mark(ui, picture.right_top() + vec2(-t.space_12, t.space_12), node, face, true);
     if matches!(node.kind, Kind::Drawing { .. }) {
         crate::icons::paint_icon(ui.painter(), Rect::from_center_size(picture.center(), Vec2::splat(56.0)), kind_icon(node), 1.0);
     }
     progress(ui, picture.shrink(1.0), face.upload);
-    let asked = details::show(hub, &response, rect, None, node, now);
+    let asked = details::show(hub, &response, rect, node);
     act.or(asked)
 }
 
-fn tree_row(hub: &mut HubState, ui: &mut Ui, rect: Rect, node: &Node, face: &Face, depth: usize, now: f64) -> Option<Act> {
+/// A row of the compact list, or of the tree at `depth` (`tree`), where a folder folds.
+fn tree_row(hub: &mut HubState, ui: &mut Ui, rect: Rect, node: &Node, face: &Face, depth: usize, tree: bool, now: f64) -> Option<Act> {
     let t = Tokens::get();
     let folder = node.is_folder();
     let mark = pos2(rect.right() - t.space_10, rect.center().y);
     let end = mark.x - t.space_10;
     let handle = format!("hub:{}", node.name);
-    let secondary = if folder { face.detail.clone() } else { last_saved(node) };
+    let secondary = if folder || hub.query().is_some() { face.detail.clone() } else { last_saved(node) };
     let row = ui_kit::Row {
         depth,
-        fold: folder.then(|| hub.unfolded.contains(&node.id)),
+        compact: !tree,
+        fold: (tree && folder).then(|| hub.unfolded.contains(&node.id)),
         icon: kind_icon(node),
-        icon_ink: folder.then_some(t.accent),
+        icon_ink: folder.then_some(accent().color),
         label: if face.renaming { "" } else { &node.name },
         handle: Some(&handle),
         name: true,
-        // The folder shown is where Upload and New folder put things.
-        selected: face.selected || (folder && hub.selected.is_none() && hub.folder == Some(node.id)),
+        // In the tree, the folder shown is where Upload and New folder put things.
+        selected: face.selected || (tree && folder && hub.selected.is_none() && hub.folder == Some(node.id)),
         secondary: &secondary,
         ..Default::default()
     };
@@ -432,25 +349,28 @@ fn tree_row(hub: &mut HubState, ui: &mut Ui, rect: Rect, node: &Node, face: &Fac
     let mut line = ui.new_child(UiBuilder::new().id_salt("row").max_rect(rect.with_max_x(end)));
     let out = ui_kit::tree_row(&mut line, Id::unique(("sc_hub_tree", hub.active, node.id)), &row);
     let mut act = out.resp.as_ref().and_then(|response| clicks(response, node, face));
-    if folder && (out.fold || out.clicked) {
+    if tree && folder && (out.fold || out.clicked) {
         hub.show_folder(Some(node.id), now);
         act = Some(Act::Fold(node.id));
     }
     if face.renaming {
         let left = out.label_left.unwrap_or(rect.left() + t.space_24 * 2.0);
-        name(hub, ui, Rect::from_min_max(pos2(left, rect.top()), pos2(end, rect.bottom())), node, face, FontId::proportional(t.font_label), now);
+        rename(hub, ui, Rect::from_min_max(pos2(left, rect.top()), pos2(end, rect.bottom())), now);
     }
-    sync_mark(ui, mark, node, face, false, now);
+    sync_mark(ui, mark, node, face, false);
     progress(ui, rect, face.upload);
-    let asked = out.resp.as_ref().and_then(|response| details::show(hub, response, rect, None, node, now));
+    let asked = out.resp.as_ref().and_then(|response| details::show(hub, response, rect, node));
     act.or(asked)
 }
 
+/// The accent folders and selections take: the model workspace's.
+fn accent() -> solidcraft_theme::TabAccent {
+    crate::workspace::tab_accent(&Tokens::get(), "MODEL")
+}
+
 /// An empty folder, or a search that found nothing.
-fn nothing_here(hub: &HubState, ui: &Ui) {
-    let t = Tokens::get();
-    let at = ui.max_rect().center_top() + vec2(0.0, 72.0);
-    let (icon, text) = if hub.query().is_some() { ("zoom", tr!("hub.no_match")) } else { ("folder", tr!("hub.empty")) };
-    crate::icons::paint_ink(ui.painter(), Rect::from_center_size(at, Vec2::splat(40.0)), icon, t.text_dim.gamma_multiply(0.5));
-    ui.painter().text(at + vec2(0.0, 34.0), Align2::CENTER_TOP, text, FontId::proportional(t.font_label), t.text_dim);
+fn nothing_here(hub: &HubState, ui: &mut Ui) {
+    let text = if hub.query().is_some() { tr!("hub.no_match") } else { tr!("hub.empty") };
+    ui.add_space(Tokens::get().space_8);
+    ui_kit::empty_box(ui, "hub_empty", text);
 }

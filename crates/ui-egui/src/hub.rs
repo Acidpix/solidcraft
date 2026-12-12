@@ -13,14 +13,14 @@ mod mock;
 
 use std::collections::{HashMap, HashSet};
 
-use egui::{Align2, Color32, FontId, Id, Rect, Response, Sense, Stroke, Ui, UiBuilder, Vec2, pos2, vec2};
+use egui::{Align2, Color32, FontId, Id, Rect, Ui, UiBuilder, Vec2, pos2, vec2};
 use mock::{Form, Hub, Kind, MoveError, NameError, NodeId};
 use serde_json::json;
 use solidcraft_engine::Session;
 use solidcraft_theme::Tokens;
 
 use crate::SolveApp;
-use crate::ui_kit::{self, BackingTooltipExt as _, Container, Edge, Item, Menu, PartCardSize, Surface};
+use crate::ui_kit::{self, BackingTooltipExt as _, Carry, Container, Crumb, Edge, Item, Menu, PartCardSize, Surface};
 
 const WIDTH: f32 = 348.0;
 const MIN_WIDTH: f32 = 300.0;
@@ -376,7 +376,15 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut Ui) {
     let room = (ui.available_width() * 0.6).max(1.0);
     let full = app.hub.width.unwrap_or(WIDTH).min(room);
     let container = Container::new(&ctx, Surface::ApplicationBar);
-    let panel = container.edge("sc_hub", Edge::Left).resizable(false).exact_size((full * progress).max(1.0)).show_separator_line(false);
+    let edge = container.edge("sc_hub", Edge::Left);
+    // While it slides, the panel's width follows the slide; once open, its edge is the stock one,
+    // dragged to change the width.
+    let settled = progress >= 1.0;
+    let panel = if settled {
+        edge.resizable(true).default_size(full).size_range(MIN_WIDTH.min(room)..=MAX_WIDTH.min(room))
+    } else {
+        edge.resizable(false).exact_size((full * progress).max(1.0))
+    };
     // The panel's state leaves the app while its body runs, which reads the app for pictures.
     let mut hub = std::mem::take(&mut app.hub);
     advance(&mut hub, now);
@@ -389,7 +397,9 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut Ui) {
         inner.set_clip_rect(outer.intersect(ui.clip_rect()));
         crate::scenario::publish_rect("hub:panel", outer);
         contents(app, &mut hub, &mut inner, body, now);
-        edge(&mut hub, &inner, body, room);
+        if settled {
+            hub.width = Some(outer.width());
+        }
     });
     confirm_delete(&mut hub, &ctx, now);
     app.hub = hub;
@@ -397,25 +407,6 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut Ui) {
     if hub.sync.is_some() || hub.motion.is_some() || hub.flash.is_some() || !hub.uploads.is_empty() || hub.opening.is_some() {
         ctx.request_repaint();
     }
-}
-
-/// The panel's right edge: a line, lit while it is dragged to change the width.
-fn edge(hub: &mut HubState, ui: &Ui, body: Rect, room: f32) {
-    let t = Tokens::get();
-    let grip = Rect::from_min_max(pos2(body.right() - 5.0, body.top()), body.max);
-    let response = crate::motion::handle(ui, grip, Id::unique("sc_hub_edge"), Sense::drag());
-    crate::scenario::publish_target("hub:edge", grip);
-    let lit = response.hovered() || response.dragged();
-    if lit {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-    }
-    if response.dragged()
-        && let Some(pointer) = response.interact_pointer_pos()
-    {
-        hub.width = Some((pointer.x - body.left()).clamp(MIN_WIDTH, MAX_WIDTH).min(room));
-    }
-    let stroke = if lit { Stroke::new(2.0, t.accent) } else { t.primary_border(t.border) };
-    ui.painter().vline(body.right() - stroke.width / 2.0, body.y_range(), stroke);
 }
 
 /// A band `height` tall cut from the top of `rest`, as a Ui of its own clipped to it.
@@ -478,7 +469,7 @@ fn contents(app: &mut SolveApp, hub: &mut HubState, ui: &mut Ui, body: Rect, now
         Some(Act::Details(id)) => {
             let shown = hub.details.take().is_some_and(|d| d.node == id);
             hub.selected = Some(id);
-            hub.details = (!shown).then(|| details::Details { node: id, since: now, tab: details::Tab::default() });
+            hub.details = (!shown).then(|| details::Details { node: id, tab: details::Tab::default() });
         }
         Some(Act::Carry(node, moving)) => hub.carried = Some(Carried { node, moving }),
         Some(Act::Delete(id)) => hub.deleting = Some(id),
@@ -509,7 +500,7 @@ fn header(hub: &mut HubState, ui: &mut Ui, now: f64) {
     let t = Tokens::get();
     let rect = ui.max_rect();
     ui.painter().rect_filled(rect, 0, t.panel_header);
-    ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, t.primary_border(t.border));
+    t.secondary_hline(ui.painter(), rect.x_range(), rect.bottom() - 0.5, t.border);
     let side = t.form_close_size;
     let button =
         |n: f32| Rect::from_center_size(pos2(rect.right() - t.space_12 - side * (n + 0.5) - t.space_2 * n, rect.center().y), Vec2::splat(side));
@@ -524,7 +515,11 @@ fn header(hub: &mut HubState, ui: &mut Ui, now: f64) {
         hub.focus_search = hub.searching;
     }
     crate::scenario::publish_target("hub:search_toggle", button(1.0));
-    if sync_button(ui, button(2.0), hub.sync.as_ref().map(|run| now - run.start)).clicked() && hub.sync.is_none() {
+    // While it runs, the button gives way to the kit's spinner.
+    if hub.sync.is_some() {
+        let spin = Rect::from_center_size(button(2.0).center(), Vec2::splat(t.space_14));
+        egui::Spinner::new().size(t.space_14).color(t.accent).paint_at(ui, spin);
+    } else if ui_kit::icon_button_at(ui, button(2.0), "refresh", tr!("hub.sync")).clicked() {
         let queue = hub.hub().map(Hub::unsynced).unwrap_or_default();
         let lasts = SYNC_S.max(SETTLE_S * (queue.len() + 1) as f64);
         hub.sync = Some(SyncRun { start: now, lasts, queue, done: 0 });
@@ -532,24 +527,12 @@ fn header(hub: &mut HubState, ui: &mut Ui, now: f64) {
     crate::scenario::publish_target("hub:sync", button(2.0));
 
     let Some(name) = hub.hub().map(|h| h.name) else { return };
-    let font = ui_kit::type_face::semibold(t.font_heading);
-    let (icon, chevron) = (16.0, 12.0);
-    let natural = ui.painter().layout_no_wrap(name.to_string(), font.clone(), t.text).size().x;
-    let left = rect.left() + t.space_8;
-    let width = (natural + icon + chevron + t.space_24 + t.space_2).min(button(2.0).left() - t.space_8 - left);
-    let title = Rect::from_min_size(pos2(left, rect.center().y - 14.0), vec2(width, 28.0));
-    let response = ui.interact(title, Id::unique("sc_hub_title"), Sense::click());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
-    crate::scenario::publish_target("hub:switch", title);
-    if response.hovered() || response.has_focus() {
-        ui.painter().rect_filled(title, t.control_radius, t.hover);
-    }
-    let icon = Rect::from_center_size(pos2(title.left() + t.space_4 + icon / 2.0, title.center().y), Vec2::splat(icon));
-    crate::icons::paint_ink(ui.painter(), icon, "hub", t.accent);
-    let chevron = Rect::from_center_size(pos2(title.right() - t.space_6 - chevron / 2.0, title.center().y), Vec2::splat(chevron));
-    crate::icons::paint_ink(ui.painter(), chevron, "chevron", t.text_dim);
-    let text = Rect::from_min_max(pos2(icon.right() + t.space_8, title.top()), pos2(chevron.left() - t.space_2, title.bottom()));
-    ui_kit::paint_text(ui, text, name, font, t.text, false);
+    let left = rect.left() + t.space_12;
+    let title = Rect::from_min_max(pos2(left, rect.top()), pos2(button(2.0).left() - t.space_8, rect.bottom()));
+    let mut row = ui.new_child(UiBuilder::new().id_salt("sc_hub_title").max_rect(title).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    let accent = crate::workspace::tab_accent(&t, "MODEL");
+    let response = ui_kit::folder_button(&mut row, name, title.width(), accent);
+    crate::scenario::publish_target("hub:switch", response.rect);
     let entry = |(i, h): (usize, &Hub)| {
         let id = format!("hub:to:{i}");
         Item::action(&id, h.name, "hub").checked(i == hub.active).alias(&id)
@@ -560,39 +543,6 @@ fn header(hub: &mut HubState, ui: &mut Ui, now: f64) {
         hub.switch(i, now);
     }
     response.backing_on_hover_text(tr!("hub.switch"));
-}
-
-/// The synchronise button: two arrows in a ring, turning for as long as the work (`running`) lasts.
-fn sync_button(ui: &Ui, rect: Rect, running: Option<f64>) -> Response {
-    let t = Tokens::get();
-    let response = ui.interact(rect, Id::unique("sc_hub_sync"), Sense::click());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, running.is_none(), tr!("hub.sync")));
-    if response.hovered() {
-        ui.painter().rect_filled(rect, t.control_radius, t.hover);
-    }
-    let ink = match running {
-        Some(_) => t.accent,
-        None if response.hovered() || response.has_focus() => t.form_ink,
-        None => t.form_dim,
-    };
-    turning_arrows(ui, rect.center(), rect.width() * 0.25, running, Stroke::new(1.5, ink));
-    response.backing_on_hover_text(tr!("hub.sync"))
-}
-
-/// Two arrows in a ring, turned by the seconds in `time`.
-fn turning_arrows(ui: &Ui, centre: egui::Pos2, radius: f32, time: Option<f64>, stroke: Stroke) {
-    const STEPS: usize = 14;
-    const SWEEP: f32 = 2.35;
-    let turn = time.filter(|_| animated(ui.ctx())).map_or(0.0, |s| (s * 1.1).fract() as f32 * std::f32::consts::TAU);
-    for half in [0.0, std::f32::consts::PI] {
-        let out = |k: f32| Vec2::angled(turn + half + SWEEP * k);
-        let arc = (0..=STEPS).map(|k| centre + out(k as f32 / STEPS as f32) * radius).collect();
-        ui.painter().add(egui::Shape::line(arc, stroke));
-        let (end, reach) = (out(1.0), radius * 0.5);
-        let (tip, along) = (centre + end * radius, vec2(-end.y, end.x));
-        let head = vec![tip + along * reach * 1.2, tip + end * reach, tip - end * reach];
-        ui.painter().add(egui::Shape::convex_polygon(head, stroke.color, Stroke::NONE));
-    }
 }
 
 fn search(hub: &mut HubState, ui: &mut Ui, now: f64) {
@@ -650,7 +600,7 @@ fn actions(app: &mut SolveApp, hub: &mut HubState, ui: &mut Ui, now: f64) {
     let segments = ui_kit::Segments {
         compact: true,
         targets: &["hub:view_large", "hub:view_compact", "hub:view_grid", "hub:view_tree"],
-        glyphs: Some(&view_glyph),
+        glyphs: Some(&view_icon),
         ..Default::default()
     };
     if ui_kit::segmented(&mut views, &mut picked, &labels, segments)
@@ -663,40 +613,12 @@ fn actions(app: &mut SolveApp, hub: &mut HubState, ui: &mut Ui, now: f64) {
     }
 }
 
-/// A view's symbol: pictures with lines, lines, four tiles, or an indented list.
-fn view_glyph(painter: &egui::Painter, rect: Rect, view: usize, ink: Color32) {
-    let c = rect.center();
-    let line = |x0: f32, x1: f32, y: f32| {
-        painter.hline(c.x + x0..=c.x + x1, c.y + y, Stroke::new(1.4, ink));
-    };
-    let tile = |x: f32, y: f32| {
-        painter.rect_filled(Rect::from_center_size(c + vec2(x, y), Vec2::splat(5.0)), 1, ink);
-    };
-    match view {
-        0 => {
-            for y in [-3.5, 3.5] {
-                tile(-4.0, y);
-                line(0.5, 6.5, y - 1.2);
-                line(0.5, 4.5, y + 1.6);
-            }
-        }
-        1 => {
-            for y in [-4.5, -1.5, 1.5, 4.5] {
-                line(-6.5, -5.0, y);
-                line(-3.0, 6.5, y);
-            }
-        }
-        2 => {
-            for (x, y) in [(-3.5, -3.5), (3.5, -3.5), (-3.5, 3.5), (3.5, 3.5)] {
-                tile(x, y);
-            }
-        }
-        _ => {
-            painter.vline(c.x - 4.5, c.y - 5.0..=c.y + 4.5, Stroke::new(1.0, ink));
-            line(-6.5, 5.0, -5.0);
-            line(-4.5, 6.5, 0.0);
-            line(-4.5, 6.5, 4.5);
-        }
+/// A view's symbol from the icon set: large list, compact list, grid or tree.
+fn view_icon(painter: &egui::Painter, rect: Rect, view: usize, ink: Color32) {
+    const ICONS: [&str; 4] = ["view_list", "view_compact", "grid", "view_tree"];
+    let side = Tokens::get().space_14;
+    if let Some(icon) = ICONS.get(view) {
+        crate::icons::paint_ink(painter, Rect::from_center_size(rect.center(), Vec2::splat(side)), icon, ink);
     }
 }
 
@@ -711,55 +633,17 @@ fn path(hub: &mut HubState, ui: &mut Ui, now: f64) {
         ui.label(egui::RichText::new(found).size(t.font_small).color(t.text_dim));
         return;
     }
-    ui.spacing_mut().item_spacing.x = t.space_2;
-    let mut to = None;
-    let side = t.control_height - t.space_4;
-    let (top, _) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
-    let ink = if hub.folder.is_none() { t.text } else { t.text_dim };
-    if ui_kit::icon_button_colored(ui, top, "home", tr!("hub.top"), Some(ink)).clicked() {
-        to = Some(None);
-    }
-    crate::scenario::publish_target("hub:path:top", top);
-    let levels: Vec<(NodeId, String)> = active.path(hub.folder).into_iter().filter_map(|id| active.node(id).map(|n| (id, n.name.clone()))).collect();
-    if levels.is_empty() {
-        ui.label(egui::RichText::new(active.name).font(ui_kit::type_face::semibold(t.font_label)).color(t.text));
-    }
-    // The nearest levels that fit; an ellipsis stands for the ones above them.
-    let natural =
-        |ui: &Ui, name: &str| ui.painter().layout_no_wrap(name.to_string(), ui_kit::type_face::semibold(t.font_label), t.text).size().x + t.space_8;
-    let step = 10.0 + 2.0 * t.space_2;
-    let mut first = levels.len();
-    let mut room = ui.available_width() - step - natural(ui, "…");
-    while let Some((_, name)) = first.checked_sub(1).and_then(|i| levels.get(i)) {
-        room -= natural(ui, name) + step;
-        // The folder shown is always named, cut short if it must be.
-        if room < 0.0 && first < levels.len() {
-            break;
+    let ids = active.path(hub.folder);
+    let names: Vec<String> = ids.iter().filter_map(|id| active.node(*id).map(|n| n.name.clone())).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    match ui_kit::breadcrumbs(ui, "hub:path", tr!("hub.top"), &names) {
+        Some(Crumb::Top) => hub.show_folder(None, now),
+        Some(Crumb::Level(i)) => {
+            if let Some(id) = ids.get(i).copied().filter(|id| hub.folder != Some(*id)) {
+                hub.show_folder(Some(id), now);
+            }
         }
-        first -= 1;
-    }
-    let hidden = first.checked_sub(1).and_then(|i| levels.get(i)).map(|(id, _)| (*id, "…".to_string()));
-    let shown: Vec<(NodeId, String)> = hidden.into_iter().chain(levels.into_iter().skip(first)).collect();
-    for (id, name) in shown {
-        let current = hub.folder == Some(id);
-        let (chevron, _) = ui.allocate_exact_size(vec2(10.0, side), Sense::hover());
-        crate::icons::paint_ink(ui.painter(), Rect::from_center_size(chevron.center(), Vec2::splat(10.0)), "chevron_right", t.text_dim);
-        let width = natural(ui, &name).min(ui.available_width()).max(0.0);
-        let (rect, _) = ui.allocate_exact_size(vec2(width, side), Sense::hover());
-        let response = ui.interact(rect, Id::unique(("sc_hub_path", id)), Sense::click());
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name.as_str()));
-        crate::scenario::publish_target(&format!("hub:path:{name}"), rect);
-        if response.hovered() && !current {
-            ui.painter().rect_filled(rect, t.control_radius, t.hover);
-        }
-        let font = if current { ui_kit::type_face::semibold(t.font_label) } else { FontId::proportional(t.font_label) };
-        ui_kit::paint_text(ui, rect.shrink2(vec2(t.space_4, 0.0)), &name, font, if current { t.text } else { t.text_dim }, false);
-        if response.clicked() {
-            to = Some(Some(id));
-        }
-    }
-    if let Some(folder) = to {
-        hub.show_folder(folder, now);
+        None => {}
     }
 }
 
@@ -814,26 +698,28 @@ fn name_error(error: NameError) -> &'static str {
 }
 
 /// What is left to send or receive, and the running synchronisation's progress.
-fn footer(hub: &HubState, ui: &Ui, rect: Rect, now: f64) {
+fn footer(hub: &HubState, ui: &mut Ui, rect: Rect, now: f64) {
     let t = Tokens::get();
-    let p = ui.painter();
-    p.rect_filled(rect, 0, t.panel_header);
-    p.hline(rect.x_range(), rect.top() + 0.5, t.primary_border(t.border));
+    ui.painter().rect_filled(rect, 0, t.panel_header);
+    t.secondary_hline(ui.painter(), rect.x_range(), rect.top() + 0.5, t.border);
     let waiting = hub.hub().map_or(0, |h| h.unsynced().len());
-    let (ink, text) = if let Some(run) = &hub.sync {
-        let done = ((now - run.start) / run.lasts).clamp(0.0, 1.0) as f32;
-        p.rect_filled(Rect::from_min_size(rect.min, vec2(rect.width() * done, 2.0)), 0, t.accent);
-        (t.accent, tr!("hub.syncing").to_string())
+    let (tone, text) = if let Some(run) = &hub.sync {
+        // The bar runs along the footer's top edge, over its rule.
+        let edge = Rect::from_min_size(rect.min, vec2(rect.width(), t.space_6));
+        let mut bar = ui.new_child(UiBuilder::new().id_salt("sc_hub_sync_bar").max_rect(edge));
+        ui_kit::progress(&mut bar, "hub_sync", ((now - run.start) / run.lasts) as f32);
+        (ui_kit::StatusTone::Dim, tr!("hub.syncing").to_string())
     } else {
         match waiting {
-            0 => (t.form_success, tr!("hub.all_synced").to_string()),
-            1 => (t.warning, tr!("hub.waiting_one").to_string()),
-            n => (t.warning, tr!("hub.waiting", n = &n.to_string())),
+            0 => (ui_kit::StatusTone::Dim, tr!("hub.all_synced").to_string()),
+            1 => (ui_kit::StatusTone::Warning, tr!("hub.waiting_one").to_string()),
+            n => (ui_kit::StatusTone::Warning, tr!("hub.waiting", n = &n.to_string())),
         }
     };
-    p.circle_filled(pos2(rect.left() + t.space_16, rect.center().y), 3.5, ink);
-    let line = Rect::from_min_max(pos2(rect.left() + t.space_24 + t.space_2, rect.top()), pos2(rect.right() - t.space_12, rect.bottom()));
-    ui_kit::paint_text(ui, line, &text, FontId::proportional(t.font_small), t.text_dim, false);
+    let line = rect.shrink2(vec2(t.space_12, 0.0));
+    let layout = egui::Layout::left_to_right(egui::Align::Center);
+    let mut band = ui.new_child(UiBuilder::new().id_salt("sc_hub_footer").max_rect(line).layout(layout));
+    ui_kit::status_line(&mut band, &text, tone);
     crate::scenario::publish_rect("hub:status", rect);
 }
 
@@ -953,40 +839,21 @@ fn insert(app: &mut SolveApp, design: &Session, name: &str) -> Result<(), String
 
 /// What is being copied or moved, and the button that puts it in the folder shown.
 fn carried(hub: &mut HubState, ui: &mut Ui, now: f64) {
-    let t = Tokens::get();
     // Nothing is carried while the band closes.
     let Some((id, moving)) = hub.carried.as_ref().map(|c| (c.node, c.moving)) else { return };
     let Some((active, node)) = hub.hub().and_then(|h| Some((h, h.node(id)?))) else { return };
     let refused = if moving { active.can_move(id, hub.folder).err() } else { None };
-    let name = node.name.clone();
-    let card = Rect::from_min_size(ui.max_rect().min, vec2(ui.max_rect().width(), t.control_height + t.space_10));
-    ui.painter().rect(card, t.radius_md, t.accent_soft, t.control_border_stroke(t.accent), egui::StrokeKind::Inside);
-    let icon = Rect::from_center_size(pos2(card.left() + t.space_16, card.center().y), Vec2::splat(t.space_16));
-    crate::icons::paint_icon(ui.painter(), icon, if moving { "move" } else { "copy" }, 1.0);
-
-    let close = Rect::from_center_size(pos2(card.right() - t.space_16, card.center().y), Vec2::splat(t.form_close_size));
-    let room = Rect::from_min_max(card.min, pos2(close.left() - t.space_4, card.bottom()));
-    let mut row = ui.new_child(UiBuilder::new().id_salt("put").max_rect(room).layout(egui::Layout::right_to_left(egui::Align::Center)));
-    let label = if moving { tr!("hub.move_here") } else { tr!("hub.paste_here") };
-    let kind = if refused.is_some() { ui_kit::Button::Enabled(false) } else { ui_kit::Button::Primary };
-    let put = ui_kit::button(&mut row, label, kind);
-    crate::scenario::publish_target("hub:put", put.rect);
-    let text = Rect::from_min_max(pos2(icon.right() + t.space_8, card.top()), pos2(put.rect.left() - t.space_8, card.bottom()));
-    ui_kit::paint_text(ui, text, &name, ui_kit::type_face::semibold(t.font_label), t.text, false);
-    let clicked = put.clicked() && refused.is_none();
     let why = match refused {
         Some(MoveError::Here) => Some(tr!("hub.move_elsewhere")),
         Some(MoveError::Taken) => Some(tr!("hub.name_taken")),
         None => None,
     };
-    if let Some(why) = why {
-        put.backing_on_disabled_hover_text(why);
-    }
-    crate::scenario::publish_target("hub:put_cancel", close);
-    if ui_kit::icon_button_at(ui, close, "close", tr!("hub.carry_cancel")).clicked() {
-        hub.carried = None;
-    } else if clicked {
-        hub.put_down(now);
+    let name = node.name.clone();
+    let (icon, action) = if moving { ("move", tr!("hub.move_here")) } else { ("copy", tr!("hub.paste_here")) };
+    match ui_kit::carry_band(ui, "hub", icon, &name, action, why, tr!("hub.carry_cancel")) {
+        Some(Carry::Cancel) => hub.carried = None,
+        Some(Carry::Put) => hub.put_down(now),
+        None => {}
     }
 }
 
